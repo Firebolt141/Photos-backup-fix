@@ -138,6 +138,41 @@ python cli.py analyze  "D:\My Pictures"          &:: what is in here, and what t
 python cli.py takeout --help        &:: all options
 ```
 
+### Shared album → Immich + Amazon Photos (command line)
+
+For a shared Google Photos album where you only want **someone else's** photos (yours already
+reach Immich/Amazon from your phone). Files are copied **unchanged**, so Immich's checksum
+dedup and Amazon's re-upload detection keep working.
+
+```bat
+:: 1. New files from her Pixel 8a → D:\Sync\new\<run>\  (Takeout or "Download all", zip or folder)
+python cli.py album-sync D:\Sync "C:\Users\you\Downloads\takeout-….zip" --album "Odawara" ^
+       --camera "Pixel 8a" --name-prefix PXL_ --tz +09:00 --dry-run
+
+:: 2. Upload that run into an Immich album (needs Node.js + npm install -g @immich/cli)
+set IMMICH_API_KEY=…   &:: or a user environment variable
+python cli.py immich-upload D:\Sync D:\Sync\new\2026-10-31_180914 --album "Odawara" ^
+       --server http://192.168.0.150:2283
+
+:: 3. Drag the same run folder into the Amazon Photos desktop app, then record it
+python cli.py album-mark D:\Sync D:\Sync\new\2026-10-31_180914 amazon
+```
+
+- **Filter:** `--camera` keeps files whose camera model matches. `--name-prefix` also keeps files
+  that have *no* camera model (Pixel videos) but a matching name. `--origin fromSharedAlbum` uses the
+  Takeout sidecar's `googlePhotosOrigin` (files without a sidecar pass). `--from` / `--to` limit the
+  local day taken, so a whole-year Takeout can be narrowed to a trip.
+- **Manifest:** `D:\Sync\_photofix\album-sync.json` remembers every file by SHA-1 (the hash Immich
+  uses), with date taken, camera, origin, albums, first-seen date and where it was uploaded. Re-runs
+  only copy files never seen before; the same photo in two exports is copied once (the one with a
+  sidecar wins).
+- **Times:** copies get their modified time set to the date taken (otherwise Immich can fall back to
+  the download time). Video times are stored in UTC without a zone, so `immich-upload` sets their
+  local time (`--tz`) in Immich's records afterwards — the files themselves are not changed.
+- **Google Takeout of a shared album leaves out other people's photos** unless you saved them to your
+  library. "Download all" in the album includes them; Takeout of your *own* album/library includes
+  the ones you saved.
+
 ### Manual setup
 
 Requires Python 3.9+, Flask 3 (`pip install -r requirements.txt`) and ExifTool (on PATH or in `.\tools\`). `core.py` and `cli.py` alone need only the standard library (Python 3.7+).

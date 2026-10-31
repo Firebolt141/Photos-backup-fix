@@ -26,9 +26,9 @@ Photos-backup-fix/
 
 | File | Purpose |
 |---|---|
-| `core.py` | All processing logic, stdlib only. `Job` base class + `Processor` (Takeout / sort-by-filename), `DriveFixer`, `FolderRenamer`, `DuplicateFinder`, `ArchiveExtractor`, `analyze_folder()` (Start-here guide); `ExifTool` (stay_open wrapper), `SidecarIndex`, `Manifest`, date helpers |
+| `core.py` | All processing logic, stdlib only. `Job` base class + `Processor` (Takeout / sort-by-filename), `DriveFixer`, `FolderRenamer`, `DuplicateFinder`, `ArchiveExtractor`, `AlbumSync` + `ImmichUpload` (shared album → Immich/Amazon), `analyze_folder()` (Start-here guide); `ExifTool` (stay_open wrapper), `SidecarIndex`, `Manifest`, date helpers |
 | `web_app.py` | Flask routes, `Hub` (SSE fan-out + replay), `Runner` (one job at a time), security guard, folder picker |
-| `cli.py` | argparse CLI over the same jobs (`takeout`, `sort`, `fix-dates`, `rename`, `dupes`, `unpack`, `analyze`) |
+| `cli.py` | argparse CLI over the same jobs (`takeout`, `sort`, `fix-dates`, `rename`, `dupes`, `unpack`, `analyze`, `album-sync`, `immich-upload`, `album-mark`) |
 | `templates/index.html` | Browser UI, no build step. Light theme = ivory/slate/clay, dark = `#151515` + dot grid; colours are CSS tokens on `:root[data-theme]`. Overview page + one `section.view` per tool; the shared `#activity` panel is moved into the active tool's `.activity-slot`. The JS `TOOLS` table drives request bodies, validation, stat tiles and result summaries |
 | `tests/` | pytest suite (`python -m pytest tests/`); ExifTool/ffmpeg tests auto-skip when missing |
 | `app.py` | Legacy tkinter UI (Takeout only) — must keep importing from `core.py` |
@@ -63,6 +63,8 @@ Photos-backup-fix/
 - `-charset filename=UTF8` and `-api WindowsLongPath=1` are added on Windows (`_common_args()`)
 - Never delete user files: duplicate handling *moves* to `_duplicates/`
 - `core.py` stays stdlib-only and Python 3.7-compatible (no 3.9+ APIs like `Path.is_relative_to`)
+- `AlbumSync` never changes file contents (byte-identical copies keep Immich/Amazon dedup working); only the copies' modified time is set. Its manifest (`_photofix/album-sync.json`) is keyed by **SHA-1** because that is Immich's checksum. Video/sidecar times are UTC → shown in `SyncOptions.tz`, stored with `tz_known=False`, and `ImmichUpload` sets them in Immich's records via the API (`PUT /assets/{id}`), never in the file
+- `ImmichUpload` shells out to the official `@immich/cli`; the API key comes from `IMMICH_API_KEY` only (never a CLI argument, never logged)
 
 ### Languages (EN / 日本語)
 

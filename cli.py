@@ -9,6 +9,10 @@ Photos Backup Fix — command-line interface (same engine as the web UI).
   python cli.py dupes     FOLDER [FOLDER2] [--move]        (find identical files)
   python cli.py unpack    DOWNLOADS DEST                   (unpack Takeout .zip/.tgz files)
   python cli.py analyze   FOLDER                           (what is in here / what to do next)
+  python cli.py album-sync    LIBRARY EXPORT... [--camera "Pixel 8a"] [--name-prefix PXL_] ...
+                                                           (new files from a shared album → LIBRARY/new/<run>/)
+  python cli.py immich-upload LIBRARY FOLDER --album NAME  (upload a run folder into an Immich album)
+  python cli.py album-mark    LIBRARY FOLDER amazon|immich (record a manual upload, e.g. Amazon Photos)
 
 Exit codes: 0 = success, 1 = could not run / stopped, 2 = finished with errors.
 """
@@ -16,6 +20,7 @@ Exit codes: 0 = success, 1 = could not run / stopped, 2 = finished with errors.
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import time
@@ -23,8 +28,9 @@ import time
 from pathlib import Path
 
 from core import __version__ as core_version
-from core import (OUTPUT_MODES, ArchiveExtractor, DriveFixer, DuplicateFinder, FolderRenamer,
-                  ProcessOptions, Processor, _fmt_size, analyze_folder, find_archives, safe_console)
+from core import (OUTPUT_MODES, SYNC_TARGETS, AlbumSync, ArchiveExtractor, DriveFixer,
+                  DuplicateFinder, FolderRenamer, ImmichUpload, ProcessOptions, Processor,
+                  SyncOptions, _fmt_size, analyze_folder, find_archives, mark_uploaded, safe_console)
 
 
 def _printer(verbose: bool):
@@ -106,11 +112,49 @@ def main(argv=None) -> int:
     p.add_argument('dest', help='folder to unpack into')
     p = sub.add_parser('analyze', parents=[common], help="describe a folder and suggest what to do")
     p.add_argument('folder')
+    p = sub.add_parser('album-sync', parents=[common],
+                       help="copy files never synced before from a shared-album export into LIBRARY/new/<run>/")
+    p.add_argument('library', help='folder that keeps the manifest, reports and new/ runs')
+    p.add_argument('exports', nargs='+', help='Takeout / "Download all" zip(s) or unpacked folder(s)')
+    p.add_argument('--album', default='', help='album name, stored in the manifest')
+    p.add_argument('--camera', action='append', default=[], metavar='MODEL',
+                   help='keep files whose camera model is MODEL (repeatable), e.g. "Pixel 8a"')
+    p.add_argument('--name-prefix', action='append', default=[], metavar='PREFIX',
+                   help='also keep files with no camera model whose name starts with PREFIX, e.g. PXL_')
+    p.add_argument('--origin', action='append', default=[], metavar='KIND',
+                   help='Takeout origin to keep, e.g. fromSharedAlbum (files without a sidecar pass)')
+    p.add_argument('--from', dest='date_from', metavar='YYYY-MM-DD', default='')
+    p.add_argument('--to', dest='date_to', metavar='YYYY-MM-DD', default='')
+    p.add_argument('--only', choices=('photos', 'videos'))
+    p.add_argument('--tz', default='', metavar='+09:00',
+                   help="offset for times stored as UTC (videos); default: this PC's")
+    p.add_argument('--no-file-times', action='store_true', help="don't set the copies' modified time")
+    p.add_argument('--dry-run', action='store_true')
+    p = sub.add_parser('immich-upload', parents=[common],
+                       help='upload a new/<run>/ folder into an Immich album (needs @immich/cli)')
+    p.add_argument('library')
+    p.add_argument('folder')
+    p.add_argument('--album', default='', help='Immich album (created if missing)')
+    p.add_argument('--server', default=os.environ.get('IMMICH_INSTANCE_URL', ''),
+                   help='e.g. http://192.168.0.150:2283 (default: $IMMICH_INSTANCE_URL); '
+                        'the API key is read from $IMMICH_API_KEY')
+    p.add_argument('--no-fix-times', action='store_true',
+                   help="don't set the local time of videos in Immich after the upload")
+    p.add_argument('--dry-run', action='store_true')
+    p = sub.add_parser('album-mark', parents=[common], help='mark a folder as uploaded (e.g. to Amazon Photos)')
+    p.add_argument('library')
+    p.add_argument('folder')
+    p.add_argument('target', choices=SYNC_TARGETS)
 
     a = ap.parse_args(argv)
     safe_console()
     if a.cmd == 'analyze':
         return _analyze(a.folder)
+    if a.cmd == 'album-mark':
+        marked, unknown = mark_uploaded(a.library, a.folder, a.target)
+        print(f'Marked {marked:,} file(s) as uploaded to {a.target}.'
+              + (f' {unknown:,} file(s) are not in the manifest.' if unknown else ''))
+        return 0
     cb = dict(on_log=_printer(a.verbose), on_progress=_progress())
 
     if a.cmd in ('takeout', 'sort'):
@@ -134,6 +178,19 @@ def main(argv=None) -> int:
             print(f'No .zip/.tgz/.tar archives found in {a.src}', file=sys.stderr)
             return 1
         job = ArchiveExtractor([str(x) for x in archives], a.dest, **cb)
+    elif a.cmd == 'album-sync':
+        opts = SyncOptions(cameras=tuple(a.camera), name_prefixes=tuple(a.name_prefix),
+                           origins=tuple(a.origin), date_from=a.date_from, date_to=a.date_to,
+                           kinds=a.only or 'all', tz=a.tz, set_file_times=not a.no_file_times,
+                           dry_run=a.dry_run)
+        job = AlbumSync(a.exports, a.library, album=a.album, options=opts, **cb)
+    elif a.cmd == 'immich-upload':
+        if not a.server:
+            print('No Immich server: pass --server or set IMMICH_INSTANCE_URL', file=sys.stderr)
+            return 1
+        job = ImmichUpload(a.folder, a.library, server=a.server, album=a.album,
+                           api_key=os.environ.get('IMMICH_API_KEY', ''),
+                           fix_times=not a.no_fix_times, dry_run=a.dry_run, **cb)
     else:
         job = DuplicateFinder(a.folders, move=a.move, **cb)
 

@@ -16,6 +16,9 @@ Tools (all built on the same `Job` base class):
   FolderRenamer    Rename legacy numeric 2024/01/15 folders to the
                    2024/January/January_15 layout used by the Android app.
   DuplicateFinder  Content-hash duplicate finder (report or move aside).
+  AlbumSync        Shared-album export → only new files from one person's
+                   device, ready for Immich / Amazon Photos (SHA-1 manifest).
+  ImmichUpload     Upload a synced folder into an Immich album (official CLI).
 
 Folder layout, fallback folders (no-date/, error/) and EXIF tag choices
 match the Android app (Übertrag) so both tools can share one drive.
@@ -2596,6 +2599,493 @@ class ArchiveExtractor(Job):
         return not self._stop.is_set() and s.archives_bad == 0
 
 
+# ── Album sync (shared Google Photos album → Immich / Amazon Photos) ──────────
+#
+# Takes a shared-album export (Takeout or "Download all"), keeps only the
+# files from one person's device, and copies the ones never seen before into
+# <library>/new/<run>/ — unchanged bytes, so Immich's checksum dedup and
+# Amazon's re-upload detection keep working. A SHA-1 manifest (the same hash
+# Immich uses) remembers every file so each run only hands over the delta.
+
+SYNC_MANIFEST = 'album-sync.json'
+SYNC_NEW_DIR = 'new'
+SYNC_EXPORTS_DIR = 'exports'
+SYNC_TARGETS = ('immich', 'amazon')
+_SYNC_TAGS = ('Make', 'Model', 'DateTimeOriginal', 'CreateDate', 'MediaCreateDate',
+              'OffsetTimeOriginal')
+
+
+def sha1_file(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(_fs(path), 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sidecar_origin(json_path: Optional[Path]) -> str:
+    """How the item got into Google Photos, from a Takeout sidecar:
+    'mobileUpload', 'fromSharedAlbum', 'fromPartnerSharing', 'webUpload', …
+    ('' when there is no sidecar or the field is missing)."""
+    if json_path is None:
+        return ''
+    try:
+        data = json.loads(Path(_fs(json_path)).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return ''
+    origin = data.get('googlePhotosOrigin') if isinstance(data, dict) else None
+    return next(iter(origin), '') if isinstance(origin, dict) else ''
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '_', text).strip(' ._')
+    return s or 'album'
+
+
+class SyncManifest:
+    """<library>/_photofix/album-sync.json — one entry per SHA-1:
+    name, size, taken (ISO with offset), tz_known, model, origin, albums,
+    first_seen, run (folder under new/), uploaded {target: ISO time}."""
+
+    def __init__(self, library: Path):
+        self.path = library / APP_DIR / SYNC_MANIFEST
+        self.files: Dict[str, dict] = {}
+        try:
+            raw = json.loads(self.path.read_text(encoding='utf-8'))
+            if isinstance(raw, dict) and isinstance(raw.get('files'), dict):
+                self.files = raw['files']
+        except (OSError, ValueError):
+            pass
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix('.tmp')
+        tmp.write_text(json.dumps({'version': 1, 'files': self.files}, indent=1, ensure_ascii=False),
+                       encoding='utf-8')
+        os.replace(tmp, self.path)
+
+
+@dataclass
+class SyncOptions:
+    cameras: Tuple[str, ...] = ()        # keep files whose camera Model is one of these
+    name_prefixes: Tuple[str, ...] = ()  # …or that have no Model and a name starting with one of these
+    origins: Tuple[str, ...] = ()        # Takeout googlePhotosOrigin kinds to keep (files without a sidecar pass)
+    date_from: str = ''                  # 'YYYY-MM-DD', local day the file was taken
+    date_to: str = ''
+    kinds: str = 'all'                   # 'all' | 'photos' | 'videos'
+    tz: str = ''                         # offset for times stored as UTC (videos); '' = this PC's
+    set_file_times: bool = True          # copies get modified time = taken time
+    dry_run: bool = False
+
+
+@dataclass
+class SyncStats:
+    total: int = 0
+    matched: int = 0          # passed the device / origin / date filters
+    new: int = 0              # copied to new/
+    already_synced: int = 0   # in the manifest from an earlier run
+    duplicates: int = 0       # same content seen earlier in this run
+    not_matched: int = 0      # someone else's photo / other device
+    filtered: int = 0         # outside the date range or the chosen kind
+    no_date: int = 0          # new, but no date found (copied anyway, flagged)
+    errors: int = 0
+    bytes_copied: int = 0
+
+
+def _taken_time(tags: dict, meta: Optional[Meta], is_video: bool,
+                tz: str) -> Tuple[Optional[datetime], str, bool]:
+    """(local wall-clock time, offset, offset_known) for a file.
+
+    Photos carry their own offset (OffsetTimeOriginal). Video times and
+    sidecar timestamps are UTC, so they are shown in *tz* and flagged as
+    offset-unknown — Immich would otherwise display them as UTC."""
+    emb = parse_embedded_date(tags, is_video)
+    if emb is not None and not is_video:        # EXIF wall time; offset may be unknown
+        return emb.dt, emb.offset, bool(emb.offset)
+    if emb is not None:
+        utc = emb.dt
+    elif meta is not None and meta.timestamp:
+        utc = PhotoDate.from_unix(meta.timestamp, 'sidecar').dt
+    else:
+        return None, '', False
+    off = tz or _local_offset(utc)
+    return utc + (_parse_offset(off) or timedelta(0)), off, False
+
+
+class AlbumSync(Job):
+    """Shared-album export → <library>/new/<run>/ with only new files from
+    the chosen device(s). Never changes or deletes the export.
+
+    Record statuses: new | already_synced | duplicate | not_matched |
+    filtered | error.
+    """
+
+    kind = 'album-sync'
+
+    def __init__(self, sources: Sequence[str], library: str, *, album: str = '',
+                 options: Optional[SyncOptions] = None, **kw):
+        super().__init__(**kw)
+        self.sources = [Path(os.path.abspath(s)) for s in sources]
+        self.library = Path(os.path.abspath(library))
+        self.album = album.strip()
+        self.opts = options or SyncOptions()
+        self.stats = SyncStats()            # type: ignore[assignment]
+        self.run_dir: Optional[Path] = None
+        self._from = _parse_day(self.opts.date_from)
+        self._to = _parse_day(self.opts.date_to)
+
+    # -- inputs ----------------------------------------------------------------
+
+    def _roots(self) -> Optional[List[Path]]:
+        """Folders to scan; archives are unpacked into exports/<album>/<today>/."""
+        roots: List[Path] = []
+        stage = self.library / SYNC_EXPORTS_DIR / _slug(self.album or 'album') / datetime.now().strftime('%Y-%m-%d')
+        for src in self.sources:
+            if not src.exists():
+                self.on_log('error', f'Not found: {src}')
+                return None
+            archives = [src] if src.is_file() and is_archive(src.name) else \
+                find_archives(src) if src.is_dir() else []
+            if src.is_dir() and not archives:
+                roots.append(src)
+                continue
+            if not archives:
+                self.on_log('error', f'Not a folder or Takeout archive: {src}')
+                return None
+            self.on_log('info', f'Unpacking {len(archives)} archive(s) into {stage}')
+            ex = ArchiveExtractor([str(a) for a in archives], str(stage), on_log=self.on_log)
+            if not ex.run():
+                return None
+            if stage not in roots:
+                roots.append(stage)
+        return roots
+
+    # -- filters ---------------------------------------------------------------
+
+    def _device_ok(self, name: str, model: str) -> bool:
+        o = self.opts
+        if not o.cameras and not o.name_prefixes:
+            return True
+        if model:
+            return model.lower() in {c.strip().lower() for c in o.cameras}
+        return any(name.lower().startswith(p.lower()) for p in o.name_prefixes)
+
+    def _origin_ok(self, origin: str) -> bool:
+        return not self.opts.origins or not origin or origin in self.opts.origins
+
+    def _kind_ok(self, is_video: bool) -> bool:
+        k = self.opts.kinds
+        return k == 'all' or (k == 'videos') == is_video
+
+    def _date_ok(self, local: Optional[datetime]) -> bool:
+        if not (self._from or self._to):
+            return True
+        if local is None:
+            return False
+        day = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return not ((self._from and day < self._from) or (self._to and day > self._to))
+
+    # -- run -------------------------------------------------------------------
+
+    def _run(self) -> bool:
+        roots = self._roots()
+        if roots is None:
+            return False
+        o, s = self.opts, self.stats
+        files: List[Tuple[Path, Path]] = []
+        for r in roots:
+            files.extend((r, p) for p in iter_media(r, exclude=[self.library / SYNC_NEW_DIR]))
+        s.total = len(files)
+        if not files:
+            self.on_log('warn', 'No photos or videos found.')
+            return True
+        manifest = SyncManifest(self.library)
+        stamp = datetime.now()
+        self.run_dir = self.library / SYNC_NEW_DIR / stamp.strftime('%Y-%m-%d_%H%M%S')
+        self.on_log('info', f'Scanning {s.total:,} files'
+                            + (' (dry run)' if o.dry_run else f' → {self.run_dir}'))
+        index = SidecarIndex()
+        # Same photo in a Takeout and a "Download all": keep the copy that has a sidecar.
+        files.sort(key=lambda rp: index.find(rp[1]) is None)
+        seen: Dict[str, str] = {}
+        taken_names: set = set()
+        try:
+            et = ExifTool()
+        except ExifToolError as e:
+            self.on_log('error', f'{e}. Install ExifTool (see README) and try again.')
+            return False
+        try:
+            for start in range(0, len(files), 200):
+                if self._stop.is_set():
+                    break
+                chunk = files[start:start + 200]
+                try:
+                    tags = et.read_tags([p for _, p in chunk], _SYNC_TAGS)
+                except ExifToolError as e:
+                    self.on_log('warn', f'Could not read camera data: {e}')
+                    tags = {}
+                for n, (root, path) in enumerate(chunk, start + 1):
+                    self._wait_if_paused()
+                    try:
+                        self._one(root, path, tags.get(_norm_key(path), {}), index, manifest,
+                                  seen, taken_names, stamp)
+                    except OSError as e:
+                        s.errors += 1
+                        self._record(FileRecord(str(path.relative_to(root)), 'error',
+                                                error=friendly_os_error(e)))
+                        self.on_log('error', f'  ✗ {path.name}: {friendly_os_error(e)}')
+                        if is_fatal_os_error(e):
+                            self.stop()
+                            break
+                    self._progress(n, s.total, path.name)
+        finally:
+            et.close()
+        if not o.dry_run:
+            try:
+                manifest.save()
+            except OSError as e:
+                self.on_log('error', f'Could not save the manifest: {friendly_os_error(e)}')
+                s.errors += 1
+        self._finish()
+        return not self._stop.is_set()
+
+    def _one(self, root: Path, path: Path, tags: dict, index: SidecarIndex,
+             manifest: SyncManifest, seen: Dict[str, str], taken_names: set,
+             stamp: datetime) -> None:
+        o, s = self.opts, self.stats
+        rel = path.relative_to(root).as_posix()
+        is_video = path.suffix.lower() in VIDEO_EXTS
+        model = str(tags.get('Model') or '').strip()
+        js = index.find(path)
+        meta = parse_meta(js) if js else None
+        origin = sidecar_origin(js)
+        local, offset, tz_known = _taken_time(tags, meta, is_video, o.tz)
+        date_txt = f'{local:%Y-%m-%d %H:%M}' + (f' {offset}' if offset else '') if local else ''
+        note = ', '.join(x for x in (model or 'no camera model', origin) if x)
+
+        if not self._device_ok(path.name, model) or not self._origin_ok(origin):
+            s.not_matched += 1
+            self._record(FileRecord(rel, 'not_matched', date=date_txt, note=note))
+            return
+        if not self._kind_ok(is_video) or not self._date_ok(local):
+            s.filtered += 1
+            self._record(FileRecord(rel, 'filtered', date=date_txt, note='outside the chosen range'))
+            return
+        s.matched += 1
+
+        digest = sha1_file(path)
+        if digest in seen:          # checked first: this run's own copies are in the manifest too
+            s.duplicates += 1
+            self._record(FileRecord(rel, 'duplicate', date=date_txt, note=f'same as {seen[digest]}'))
+            return
+        seen[digest] = rel
+        entry = manifest.files.get(digest)
+        if entry is not None:
+            s.already_synced += 1
+            if self.album and self.album not in entry.setdefault('albums', []):
+                entry['albums'].append(self.album)
+            self._record(FileRecord(rel, 'already_synced', date=date_txt,
+                                    note=f'first seen {entry.get("first_seen", "?")}'))
+            return
+
+        dest_name = _unique_path(Path(path.name), lambda p: p.name.lower() in taken_names).name
+        taken_names.add(dest_name.lower())
+        size = os.path.getsize(_fs(path))
+        if local is None:
+            s.no_date += 1
+        if not o.dry_run:
+            assert self.run_dir is not None
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            target = self.run_dir / dest_name
+            tmp = self.run_dir / f'{_TMP_PREFIX}{dest_name}'
+            shutil.copy2(_fs(path), _fs(tmp))
+            os.replace(_fs(tmp), _fs(target))
+            if o.set_file_times and local is not None:
+                _set_file_times(target, PhotoDate(local, offset or _local_offset(local), 'embedded'))
+            if js is not None:
+                # Keep the sidecar next to its (possibly renamed) photo.
+                js_name = dest_name + js.name[len(path.name):] if js.name.startswith(path.name) else js.name
+                shutil.copy2(_fs(js), _fs(self.run_dir / js_name))
+            manifest.files[digest] = {
+                'name': dest_name, 'size': size, 'model': model, 'origin': origin,
+                'taken': local.strftime('%Y-%m-%dT%H:%M:%S') + offset if local else '',
+                'tz_known': tz_known, 'video': is_video,
+                'albums': [self.album] if self.album else [],
+                'first_seen': stamp.strftime('%Y-%m-%d'), 'run': self.run_dir.name, 'uploaded': {},
+            }
+        s.new += 1
+        s.bytes_copied += size
+        self._record(FileRecord(rel, 'new', dest=dest_name, date=date_txt,
+                                note=note + ('' if local else ', no date found')))
+        self.on_log('file', f'  + {rel}')
+
+    def _finish(self) -> None:
+        s, o = self.stats, self.opts
+        folder = self.run_dir if s.new and not o.dry_run else None
+        self.report_path = write_report(
+            self.library, 'album-sync',
+            {'sources': [str(x) for x in self.sources], 'album': self.album,
+             'new_folder': str(folder) if folder else '', 'dry_run': o.dry_run,
+             'filters': {'cameras': list(o.cameras), 'name_prefixes': list(o.name_prefixes),
+                         'origins': list(o.origins), 'from': o.date_from, 'to': o.date_to,
+                         'kinds': o.kinds}, **asdict(s)},
+            [r.as_dict() for r in self.records], ('file', 'status', 'dest', 'date', 'note', 'error'))
+        self.on_log('info', '─' * 55)
+        self.on_log('info', f'Finished. Matched: {s.matched:,} of {s.total:,} | New: {s.new:,} '
+                            f'({_fmt_size(s.bytes_copied)}) | Already synced: {s.already_synced:,} | '
+                            f'Duplicates: {s.duplicates:,} | Other people/devices: {s.not_matched:,} | '
+                            f'Outside range: {s.filtered:,} | Errors: {s.errors:,}')
+        if s.no_date:
+            self.on_log('warn', f'{s.no_date:,} new file(s) have no date — check them before uploading.')
+        if folder:
+            self.on_log('ok', f'Ready to upload: {folder}')
+        elif s.new and o.dry_run:
+            self.on_log('info', 'Dry run: nothing was copied.')
+        if self.report_path:
+            self.on_log('info', f'Report: {self.report_path}  (+ .csv)')
+
+
+def mark_uploaded(library: str, folder: str, target: str) -> Tuple[int, int]:
+    """Mark every file in *folder* as uploaded to *target* ('immich' or
+    'amazon') in the library's sync manifest. Returns (marked, unknown)."""
+    if target not in SYNC_TARGETS:
+        raise ValueError(f'target must be one of {SYNC_TARGETS}')
+    manifest = SyncManifest(Path(os.path.abspath(library)))
+    now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    marked = unknown = 0
+    for p in iter_media(Path(os.path.abspath(folder))):
+        entry = manifest.files.get(sha1_file(p))
+        if entry is None:
+            unknown += 1
+            continue
+        entry.setdefault('uploaded', {})[target] = now
+        marked += 1
+    manifest.save()
+    return marked, unknown
+
+
+# ── Immich ────────────────────────────────────────────────────────────────────
+
+class ImmichError(Exception):
+    pass
+
+
+class ImmichClient:
+    """Tiny Immich REST client (stdlib only). The API key is sent as the
+    x-api-key header and never logged."""
+
+    def __init__(self, server: str, api_key: str, timeout: float = 30.0):
+        self.base = server.rstrip('/')
+        if not self.base.endswith('/api'):
+            self.base += '/api'
+        self.key = api_key
+        self.timeout = timeout
+
+    def _call(self, method: str, path: str, body=None):
+        import urllib.error
+        import urllib.request
+        data = json.dumps(body).encode('utf-8') if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, method=method,
+                                     headers={'x-api-key': self.key, 'Accept': 'application/json',
+                                              **({'Content-Type': 'application/json'} if data else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError as e:
+            raise ImmichError(f'Immich {method} {path}: HTTP {e.code}') from None
+        except (urllib.error.URLError, OSError) as e:
+            raise ImmichError(f'Cannot reach Immich at {self.base}: {getattr(e, "reason", e)}') from None
+        return json.loads(raw) if raw else None
+
+    def find_by_checksum(self, sha1_hex: str) -> List[dict]:
+        import base64
+        b64 = base64.b64encode(bytes.fromhex(sha1_hex)).decode('ascii')
+        res = self._call('POST', '/search/metadata', {'checksum': b64, 'withExif': True})
+        return list(((res or {}).get('assets') or {}).get('items') or [])
+
+    def set_date(self, asset_id: str, iso_with_offset: str) -> None:
+        self._call('PUT', f'/assets/{asset_id}', {'dateTimeOriginal': iso_with_offset})
+
+
+def find_immich_cli() -> Optional[str]:
+    """The official Immich CLI (npm install -g @immich/cli)."""
+    found = shutil.which('immich')
+    if found:
+        return found
+    if _SYS == 'Windows':
+        cand = Path(os.environ.get('APPDATA', '')) / 'npm' / 'immich.cmd'
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+class ImmichUpload(Job):
+    """Uploads a new/<run>/ folder into an Immich album with the official
+    CLI, then sets the right local time on files whose time was stored as
+    UTC (videos) — Immich's records only, the files are not changed — and
+    marks everything as uploaded in the sync manifest."""
+
+    kind = 'immich'
+
+    def __init__(self, folder: str, library: str, *, server: str, api_key: str, album: str = '',
+                 fix_times: bool = True, dry_run: bool = False, **kw):
+        super().__init__(**kw)
+        self.folder = Path(os.path.abspath(folder))
+        self.library = Path(os.path.abspath(library))
+        self.server, self.api_key, self.album = server, api_key, album
+        self.fix_times, self.dry_run = fix_times, dry_run
+
+    def _run(self) -> bool:
+        cli = find_immich_cli()
+        if not cli:
+            self.on_log('error', 'Immich CLI not found. Install Node.js, then run: npm install -g @immich/cli')
+            return False
+        if not self.api_key:
+            self.on_log('error', 'No Immich API key (set the IMMICH_API_KEY environment variable).')
+            return False
+        args = [cli, 'upload', '--no-progress', '--ignore', '**/*.json']
+        if self.album:
+            args += ['--album-name', self.album]
+        if self.dry_run:
+            args.append('--dry-run')
+        env = dict(os.environ, IMMICH_INSTANCE_URL=self.server, IMMICH_API_KEY=self.api_key)
+        self.on_log('info', f'Uploading {self.folder} to {self.server}'
+                            + (f' (album "{self.album}")' if self.album else ''))
+        proc = subprocess.run([*args, str(self.folder)], capture_output=True, env=env, **_popen_kwargs())
+        for line in (proc.stdout + proc.stderr).decode('utf-8', 'replace').splitlines():
+            if line.strip():
+                self.on_log('info' if proc.returncode == 0 else 'error', '  ' + line.strip())
+        if proc.returncode != 0:
+            self.on_log('error', f'Immich CLI failed (exit code {proc.returncode}).')
+            return False
+        if self.dry_run:
+            return True
+
+        manifest = SyncManifest(self.library)
+        client = ImmichClient(self.server, self.api_key)
+        now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        fixed = marked = 0
+        for p in iter_media(self.folder):
+            digest = sha1_file(p)
+            entry = manifest.files.get(digest)
+            if entry is None:
+                continue
+            if self.fix_times and not entry.get('tz_known') and entry.get('taken') \
+                    and _parse_offset(entry['taken'][19:]) is not None:
+                try:
+                    for asset in client.find_by_checksum(digest):
+                        client.set_date(asset['id'], entry['taken'])
+                        fixed += 1
+                        self.on_log('ok', f'  time set: {p.name} → {entry["taken"]}')
+                except ImmichError as e:
+                    self.on_log('warn', f'  could not set the time of {p.name}: {e}')
+            entry.setdefault('uploaded', {})['immich'] = now
+            marked += 1
+        manifest.save()
+        self.on_log('info', f'Marked {marked:,} file(s) as uploaded to Immich; fixed the time of {fixed:,}.')
+        return True
+
+
 # ── Folder analysis (the "Start here" guide) ──────────────────────────────────
 
 def _dated_parts(parts: Sequence[str]) -> Optional[Tuple[bool]]:
@@ -2783,4 +3273,6 @@ __all__ = [
     'build_tag_args', 'build_exiftool_args', 'find_exiftool', 'find_duplicates',
     'find_duplicate_groups', 'collect_dated_files', 'plan_folder_renames', 'iter_media',
     'ArchiveExtractor', 'find_archives', 'safe_member_path', 'analyze_folder', 'friendly_os_error',
+    'AlbumSync', 'SyncOptions', 'SyncStats', 'SyncManifest', 'mark_uploaded', 'sha1_file',
+    'sidecar_origin', 'ImmichClient', 'ImmichError', 'ImmichUpload', 'find_immich_cli',
 ]

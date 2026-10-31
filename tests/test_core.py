@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -803,3 +803,71 @@ def test_wrong_extension_is_corrected(tmp_path):
     assert 'corrected' in job.records[0].note
     assert core._real_extension('Not a valid PNG (looks more like a JPEG)') == '.jpg'
     assert core._real_extension('Error: something else') is None
+
+
+# ── Album sync ────────────────────────────────────────────────────────────────
+
+def test_sidecar_origin(tmp_path):
+    shared = sidecar(tmp_path / 'a.jpg.json', 1, googlePhotosOrigin={'fromSharedAlbum': {}})
+    mine = sidecar(tmp_path / 'b.jpg.json', 1, googlePhotosOrigin={'mobileUpload': {'deviceType': 'ANDROID_PHONE'}})
+    assert core.sidecar_origin(shared) == 'fromSharedAlbum'
+    assert core.sidecar_origin(mine) == 'mobileUpload'
+    assert core.sidecar_origin(sidecar(tmp_path / 'c.jpg.json', 1)) == ''
+    assert core.sidecar_origin(None) == ''
+
+
+def test_taken_time_video_is_utc_shown_in_tz():
+    tags = {'CreateDate': '2026:10:30 05:39:33'}
+    local, off, known = core._taken_time(tags, None, True, '+09:00')
+    assert local == datetime(2026, 10, 30, 14, 39, 33) and off == '+09:00' and not known
+    photo = {'DateTimeOriginal': '2026:10:30 09:47:45', 'OffsetTimeOriginal': '+09:00'}
+    assert core._taken_time(photo, None, False, '+00:00') == (datetime(2026, 10, 30, 9, 47, 45), '+09:00', True)
+    ts = int(datetime(2026, 10, 30, 5, 39, 33, tzinfo=timezone.utc).timestamp())
+    assert core._taken_time({}, Meta(timestamp=ts), False, '+09:00')[0] == datetime(2026, 10, 30, 14, 39, 33)
+    assert core._taken_time({}, None, False, '') == (None, '', False)
+
+
+def _camera_jpeg(path: Path, model: str, when: str, salt: bytes) -> Path:
+    jpeg(path, salt)
+    subprocess.run(['exiftool', '-q', '-overwrite_original', f'-Model={model}', '-Make=Test',
+                    f'-DateTimeOriginal={when}', '-OffsetTimeOriginal=+09:00', str(path)], check=True)
+    return path
+
+
+@needs_exiftool
+def test_album_sync_filters_dedups_and_marks(tmp_path):
+    exp = tmp_path / 'export/Takeout/Google Photos/Trip'
+    hers = _camera_jpeg(exp / 'PXL_1.jpg', 'Pixel 8a', '2026:10:30 09:47:45', b'hers')
+    sidecar(exp / 'PXL_1.jpg.supplemental-metadata.json', 1,
+            googlePhotosOrigin={'fromSharedAlbum': {}})
+    _camera_jpeg(exp / 'IMG_2.jpg', 'OnePlus 11 5G', '2026:10:30 10:00:00', b'mine')
+    _camera_jpeg(exp / 'PXL_old.jpg', 'Pixel 8a', '2026:09:01 10:00:00', b'old')
+    (exp / 'PXL_3.mp4').write_bytes(b'not really a video')                 # no model → name prefix
+    shutil.copy(hers, tmp_path / 'export/copy_of_hers.jpg')               # same bytes elsewhere
+    lib = tmp_path / 'lib'
+    opts = core.SyncOptions(cameras=('Pixel 8a',), name_prefixes=('PXL_',), tz='+09:00')
+
+    ranged = core.SyncOptions(cameras=('Pixel 8a',), name_prefixes=('PXL_',), date_from='2026-10-01',
+                              dry_run=True)
+    dry = core.AlbumSync([str(tmp_path / 'export')], str(lib), options=ranged)
+    assert dry.run() and (dry.stats.new, dry.stats.filtered) == (1, 2)    # September + undated video
+    assert not (lib / core.SYNC_NEW_DIR).exists()
+
+    job = core.AlbumSync([str(tmp_path / 'export')], str(lib), album='Trip', options=opts)
+    assert job.run()
+    s = job.stats
+    assert (s.total, s.new, s.duplicates, s.not_matched, s.filtered) == (5, 3, 1, 1, 0)
+    assert [r.file for r in job.records if r.status == 'duplicate'] == ['copy_of_hers.jpg']   # sidecar copy wins
+    out = sorted(p.name for p in job.run_dir.iterdir())
+    assert 'PXL_1.jpg' in out and 'PXL_1.jpg.supplemental-metadata.json' in out and 'PXL_3.mp4' in out
+    assert 'IMG_2.jpg' not in out
+    assert (job.run_dir / 'PXL_1.jpg').read_bytes() == hers.read_bytes()   # copied unchanged
+    entry = core.SyncManifest(lib).files[core.sha1_file(hers)]
+    assert entry['origin'] == 'fromSharedAlbum' and entry['taken'] == '2026-10-30T09:47:45+09:00'
+    assert entry['tz_known'] and entry['albums'] == ['Trip'] and entry['uploaded'] == {}
+
+    again = core.AlbumSync([str(tmp_path / 'export')], str(lib), options=opts)
+    assert again.run() and again.stats.new == 0 and again.stats.already_synced == 3
+
+    assert core.mark_uploaded(str(lib), str(job.run_dir), 'amazon') == (3, 0)
+    assert 'amazon' in core.SyncManifest(lib).files[core.sha1_file(hers)]['uploaded']
