@@ -162,6 +162,18 @@ python cli.py album-mark D:\Sync D:\Sync\new\2026-10-31_180914 amazon
   that have *no* camera model (Pixel videos) but a matching name. `--origin fromSharedAlbum` uses the
   Takeout sidecar's `googlePhotosOrigin` (files without a sidecar pass). `--from` / `--to` limit the
   local day taken, so a whole-year Takeout can be narrowed to a trip.
+- **Only what's new since the last backup:** `--previous FOLDER` (an earlier transfer folder,
+  repeatable) skips files with the same **name**, and `--since last` keeps only files taken after the
+  newest file in those folders / the manifest (or give a time: `--since "2026-10-30 21:25"`). Files
+  taken before the cutoff that are *not* in an earlier backup are reported as "uploaded late?" instead
+  of being silently dropped. `--out FOLDER` puts the files to transfer straight into a folder of your
+  choice (existing files there are never overwritten):
+
+  ```bat
+  python cli.py album-sync D:\Sync "C:\Users\you\Downloads\GGTD Phase 2-1-001_2" --camera "Pixel 8a" ^
+         --name-prefix PXL_ --tz +09:00 --previous "D:\Transfers\2026-10-31" --since last ^
+         --out "D:\Transfers\2026-11-11"
+  ```
 - **Manifest:** `D:\Sync\_photofix\album-sync.json` remembers every file by SHA-1 (the hash Immich
   uses), with date taken, camera, origin, albums, first-seen date and where it was uploaded. Re-runs
   only copy files never seen before; the same photo in two exports is copied once (the one with a

@@ -871,3 +871,34 @@ def test_album_sync_filters_dedups_and_marks(tmp_path):
 
     assert core.mark_uploaded(str(lib), str(job.run_dir), 'amazon') == (3, 0)
     assert 'amazon' in core.SyncManifest(lib).files[core.sha1_file(hers)]['uploaded']
+
+
+@needs_exiftool
+def test_album_sync_since_last_backup_and_names(tmp_path):
+    prev = tmp_path / 'backup1'
+    _camera_jpeg(prev / 'PXL_old.jpg', 'Pixel 8a', '2026:10:30 21:25:09', b'old')
+    exp = tmp_path / 'download2'
+    exp.mkdir()
+    shutil.copy(prev / 'PXL_old.jpg', exp / 'PXL_old.jpg')                   # already backed up
+    _camera_jpeg(exp / 'PXL_new.jpg', 'Pixel 8a', '2026:11:02 21:02:47', b'new')
+    _camera_jpeg(exp / 'PXL_late.jpg', 'Pixel 8a', '2026:10:29 08:00:00', b'late')    # older, never backed up
+    out = tmp_path / 'transfer'
+    jpeg(out / 'PXL_new.jpg', b'something already in the final folder')
+    opts = core.SyncOptions(cameras=('Pixel 8a',), since='last', previous=(str(prev),), out_dir=str(out))
+
+    job = core.AlbumSync([str(exp)], str(tmp_path / 'lib'), options=opts)
+    assert job.run()
+    s = job.stats
+    assert job.cutoff == datetime(2026, 10, 30, 21, 25, 9)
+    assert (s.new, s.before_since, s.late) == (1, 2, 1)
+    late = [r for r in job.records if r.file == 'PXL_late.jpg'][0]
+    assert late.status == 'before_since' and 'uploaded late' in late.note
+    assert sorted(p.name for p in out.iterdir()) == ['PXL_new.jpg', 'PXL_new_1.jpg']   # never overwritten
+
+    names_only = core.AlbumSync([str(exp)], str(tmp_path / 'lib2'), options=core.SyncOptions(
+        cameras=('Pixel 8a',), previous=(str(prev),), dry_run=True))
+    assert names_only.run()
+    assert (names_only.stats.new, names_only.stats.already_synced) == (2, 1)
+
+    bad = core.AlbumSync([str(exp)], str(tmp_path / 'lib3'), options=core.SyncOptions(since='last'))
+    assert not bad.run()                      # no manifest and no --previous → nothing to compare with

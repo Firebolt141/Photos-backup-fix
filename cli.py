@@ -128,6 +128,15 @@ def main(argv=None) -> int:
     p.add_argument('--only', choices=('photos', 'videos'))
     p.add_argument('--tz', default='', metavar='+09:00',
                    help="offset for times stored as UTC (videos); default: this PC's")
+    p.add_argument('--since', default='', metavar='WHEN',
+                   help='only files taken after this local time: "YYYY-MM-DD HH:MM", or "last" = the newest '
+                        'file in the manifest / --previous folders')
+    p.add_argument('--previous', action='append', default=[], metavar='FOLDER',
+                   help='earlier backup folder (repeatable): files with the same name count as backed up')
+    p.add_argument('--match-names', action='store_true',
+                   help='also skip files whose name is already in the manifest')
+    p.add_argument('--out', default='', metavar='FOLDER',
+                   help='final folder for the files to transfer (default: LIBRARY/new/<date_time>/)')
     p.add_argument('--no-file-times', action='store_true', help="don't set the copies' modified time")
     p.add_argument('--dry-run', action='store_true')
     p = sub.add_parser('immich-upload', parents=[common],
@@ -181,8 +190,9 @@ def main(argv=None) -> int:
     elif a.cmd == 'album-sync':
         opts = SyncOptions(cameras=tuple(a.camera), name_prefixes=tuple(a.name_prefix),
                            origins=tuple(a.origin), date_from=a.date_from, date_to=a.date_to,
-                           kinds=a.only or 'all', tz=a.tz, set_file_times=not a.no_file_times,
-                           dry_run=a.dry_run)
+                           kinds=a.only or 'all', tz=a.tz, since=a.since, previous=tuple(a.previous),
+                           match_names=a.match_names, out_dir=a.out,
+                           set_file_times=not a.no_file_times, dry_run=a.dry_run)
         job = AlbumSync(a.exports, a.library, album=a.album, options=opts, **cb)
     elif a.cmd == 'immich-upload':
         if not a.server:

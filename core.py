@@ -2674,6 +2674,10 @@ class SyncOptions:
     date_to: str = ''
     kinds: str = 'all'                   # 'all' | 'photos' | 'videos'
     tz: str = ''                         # offset for times stored as UTC (videos); '' = this PC's
+    since: str = ''                      # only files taken after this local time; 'last' = last backup
+    previous: Tuple[str, ...] = ()       # earlier backup folders: their file names count as backed up
+    match_names: bool = False            # also treat names already in the manifest as backed up
+    out_dir: str = ''                    # final folder for this run ('' = <library>/new/<run>/)
     set_file_times: bool = True          # copies get modified time = taken time
     dry_run: bool = False
 
@@ -2687,6 +2691,8 @@ class SyncStats:
     duplicates: int = 0       # same content seen earlier in this run
     not_matched: int = 0      # someone else's photo / other device
     filtered: int = 0         # outside the date range or the chosen kind
+    before_since: int = 0     # taken before the --since cutoff (last backup)
+    late: int = 0             # ...of those, not in any earlier backup by name: uploaded late?
     no_date: int = 0          # new, but no date found (copied anyway, flagged)
     errors: int = 0
     bytes_copied: int = 0
@@ -2717,7 +2723,11 @@ class AlbumSync(Job):
     the chosen device(s). Never changes or deletes the export.
 
     Record statuses: new | already_synced | duplicate | not_matched |
-    filtered | error.
+    filtered | before_since | error.
+
+    "Already backed up" is decided by SHA-1 (manifest) and, with
+    `previous` / `match_names`, by file name: a "Download all" names files
+    exactly like the phone did, so names are a reliable second check.
     """
 
     kind = 'album-sync'
@@ -2733,6 +2743,8 @@ class AlbumSync(Job):
         self.run_dir: Optional[Path] = None
         self._from = _parse_day(self.opts.date_from)
         self._to = _parse_day(self.opts.date_to)
+        self.cutoff: Optional[datetime] = None      # resolved --since
+        self._known_names: Dict[str, str] = {}      # lower-case name -> where it was backed up
 
     # -- inputs ----------------------------------------------------------------
 
@@ -2785,6 +2797,70 @@ class AlbumSync(Job):
         day = local.replace(hour=0, minute=0, second=0, microsecond=0)
         return not ((self._from and day < self._from) or (self._to and day > self._to))
 
+    # -- earlier backups ---------------------------------------------------------
+
+    def _load_previous(self, et: 'ExifTool', manifest: SyncManifest) -> Optional[datetime]:
+        """Collect names from earlier backups; return the latest time taken
+        among them (the "last backup" moment)."""
+        last: Optional[datetime] = None
+        if self.opts.match_names:
+            for e in manifest.files.values():
+                if e.get('name'):
+                    self._known_names.setdefault(e['name'].lower(), f'run {e.get("run", "?")}')
+        for e in manifest.files.values():
+            try:
+                t = datetime.strptime(str(e.get('taken', ''))[:19], '%Y-%m-%dT%H:%M:%S')
+            except ValueError:
+                continue
+            last = t if last is None or t > last else last
+        index = SidecarIndex()
+        for folder in self.opts.previous:
+            root = Path(os.path.abspath(folder))
+            if not root.is_dir():
+                self.on_log('warn', f'Earlier backup folder not found: {root}')
+                continue
+            files = iter_media(root)
+            for p in files:
+                self._known_names.setdefault(p.name.lower(), str(root))
+            for start in range(0, len(files), 200):
+                chunk = files[start:start + 200]
+                try:
+                    tags = et.read_tags(chunk, _SYNC_TAGS)
+                except ExifToolError:
+                    tags = {}
+                for p in chunk:
+                    js = index.find(p)
+                    t, _, _ = _taken_time(tags.get(_norm_key(p), {}), parse_meta(js) if js else None,
+                                          p.suffix.lower() in VIDEO_EXTS, self.opts.tz)
+                    if t is not None and (last is None or t > last):
+                        last = t
+            self.on_log('info', f'Earlier backup: {len(files):,} files in {root}')
+        return last
+
+    def _resolve_since(self, last: Optional[datetime]) -> bool:
+        since = self.opts.since.strip()
+        if not since:
+            return True
+        if since.lower() == 'last':
+            if last is None:
+                self.on_log('error', 'No earlier backup found for --since last '
+                                     '(give --previous FOLDER or run once without --since).')
+                return False
+            self.cutoff = last
+        else:
+            for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%dT%H:%M',
+                        '%Y-%m-%d'):
+                try:
+                    self.cutoff = datetime.strptime(since, fmt)
+                    break
+                except ValueError:
+                    continue
+            if self.cutoff is None:
+                self.on_log('error', f'Could not read --since "{since}" (use YYYY-MM-DD HH:MM or "last").')
+                return False
+        self.on_log('info', f'Only files taken after {self.cutoff:%Y-%m-%d %H:%M:%S} (local time)')
+        return True
+
     # -- run -------------------------------------------------------------------
 
     def _run(self) -> bool:
@@ -2801,20 +2877,24 @@ class AlbumSync(Job):
             return True
         manifest = SyncManifest(self.library)
         stamp = datetime.now()
-        self.run_dir = self.library / SYNC_NEW_DIR / stamp.strftime('%Y-%m-%d_%H%M%S')
-        self.on_log('info', f'Scanning {s.total:,} files'
-                            + (' (dry run)' if o.dry_run else f' → {self.run_dir}'))
+        self.run_dir = Path(os.path.abspath(o.out_dir)) if o.out_dir else \
+            self.library / SYNC_NEW_DIR / stamp.strftime('%Y-%m-%d_%H%M%S')
         index = SidecarIndex()
         # Same photo in a Takeout and a "Download all": keep the copy that has a sidecar.
         files.sort(key=lambda rp: index.find(rp[1]) is None)
         seen: Dict[str, str] = {}
-        taken_names: set = set()
+        # Never overwrite what is already in a reused final folder.
+        taken_names = {p.name.lower() for p in self.run_dir.iterdir()} if self.run_dir.is_dir() else set()
         try:
             et = ExifTool()
         except ExifToolError as e:
             self.on_log('error', f'{e}. Install ExifTool (see README) and try again.')
             return False
         try:
+            if not self._resolve_since(self._load_previous(et, manifest)):
+                return False
+            self.on_log('info', f'Scanning {s.total:,} files'
+                                + (' (dry run)' if o.dry_run else f' → {self.run_dir}'))
             for start in range(0, len(files), 200):
                 if self._stop.is_set():
                     break
@@ -2871,7 +2951,22 @@ class AlbumSync(Job):
             s.filtered += 1
             self._record(FileRecord(rel, 'filtered', date=date_txt, note='outside the chosen range'))
             return
+        known = self._known_names.get(path.name.lower())
+        if self.cutoff is not None and (local is None or local <= self.cutoff):
+            s.before_since += 1
+            if self._known_names and known is None:
+                s.late += 1
+                self._record(FileRecord(rel, 'before_since', date=date_txt,
+                                        note='taken before the last backup but not in it: uploaded late?'))
+                self.on_log('warn', f'  ? {rel}: taken before the last backup but not in it')
+            else:
+                self._record(FileRecord(rel, 'before_since', date=date_txt, note='taken before the last backup'))
+            return
         s.matched += 1
+        if known is not None:
+            s.already_synced += 1
+            self._record(FileRecord(rel, 'already_synced', date=date_txt, note=f'same name in {known}'))
+            return
 
         digest = sha1_file(path)
         if digest in seen:          # checked first: this run's own copies are in the manifest too
@@ -2928,13 +3023,19 @@ class AlbumSync(Job):
              'new_folder': str(folder) if folder else '', 'dry_run': o.dry_run,
              'filters': {'cameras': list(o.cameras), 'name_prefixes': list(o.name_prefixes),
                          'origins': list(o.origins), 'from': o.date_from, 'to': o.date_to,
-                         'kinds': o.kinds}, **asdict(s)},
+                         'kinds': o.kinds, 'since': self.cutoff.isoformat() if self.cutoff else '',
+                         'previous': list(o.previous), 'match_names': o.match_names}, **asdict(s)},
             [r.as_dict() for r in self.records], ('file', 'status', 'dest', 'date', 'note', 'error'))
         self.on_log('info', '─' * 55)
         self.on_log('info', f'Finished. Matched: {s.matched:,} of {s.total:,} | New: {s.new:,} '
                             f'({_fmt_size(s.bytes_copied)}) | Already synced: {s.already_synced:,} | '
                             f'Duplicates: {s.duplicates:,} | Other people/devices: {s.not_matched:,} | '
-                            f'Outside range: {s.filtered:,} | Errors: {s.errors:,}')
+                            f'Outside range: {s.filtered:,}'
+                            + (f' | Before last backup: {s.before_since:,}' if self.cutoff else '')
+                            + f' | Errors: {s.errors:,}')
+        if s.late:
+            self.on_log('warn', f'{s.late:,} file(s) were taken before the last backup but are not in it '
+                                f'(uploaded late?). They were NOT copied; see the report, or rerun without --since.')
         if s.no_date:
             self.on_log('warn', f'{s.no_date:,} new file(s) have no date — check them before uploading.')
         if folder:
