@@ -63,6 +63,7 @@ VIDEO_EXTS = {
     '.mp4', '.mov', '.qt', '.avi', '.m4v', '.mkv', '.wmv', '.asf', '.3gp', '.3g2',
     '.mpg', '.mpeg', '.mts', '.m2ts', '.m2t', '.vob', '.mod', '.tod', '.flv', '.f4v',
     '.webm', '.ogv', '.ts', '.divx', '.dv', '.insv',
+    '.mp',      # Google Takeout's video half of a Pixel motion photo (PXL_x.MP next to PXL_x.MP.jpg)
 }
 ALL_MEDIA = IMAGE_EXTS | VIDEO_EXTS
 
@@ -71,7 +72,7 @@ ALL_MEDIA = IMAGE_EXTS | VIDEO_EXTS
 NON_WRITABLE_EXTS = {
     '.bmp', '.raw', '.x3f', '.crw', '.kdc', '.dcr', '.mrw', '.mef', '.mos', '.srf', '.sr2',
     '.avi', '.mkv', '.wmv', '.asf', '.mpg', '.mpeg', '.mts', '.m2ts', '.m2t', '.vob',
-    '.mod', '.tod', '.flv', '.webm', '.ogv', '.ts', '.divx', '.dv',
+    '.mod', '.tod', '.flv', '.webm', '.ogv', '.ts', '.divx', '.dv', '.mp',
 }
 
 # Archives a Google Takeout download comes as (see `ArchiveExtractor`).
