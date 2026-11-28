@@ -98,16 +98,26 @@ def main() -> int:
         if len(idx) < 2:
             continue
         hashes = {}
+        gone = []
         for i in idx:
             try:
                 h = core.full_hash(Path(rows[i]['path']))
             except OSError:
+                gone.append(i)       # file no longer there (e.g. staging already cleaned up)
                 continue
             if h in hashes:
                 union(hashes[h], i)
                 exact_links += 1
             else:
                 hashes[h] = i
+        # A file that is gone can't be re-hashed; its indexed fingerprint (exact size + first
+        # and last 64 KB) is then the identity, as long as it is unambiguous.
+        if gone and len(hashes) <= 1:
+            anchor = next(iter(hashes.values()), gone[0])
+            for i in gone:
+                if find(i) != find(anchor):
+                    union(anchor, i)
+                    exact_links += 1
     for idx in by_same.values():
         for i in idx[1:]:
             if find(i) != find(idx[0]):
